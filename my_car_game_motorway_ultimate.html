@@ -3318,6 +3318,18 @@ function buildCockpit() {
   });
   const col = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.045, 0.3, 10).rotateX(Math.PI / 2), XM.dash); col.position.z = -0.17; cockpitWheel.add(col);
   const wheelHolder = new THREE.Group(); wheelHolder.position.set(dx, dashY - 0.02, dashZ + 0.34); wheelHolder.rotation.x = -0.42; wheelHolder.add(cockpitWheel); cockpit.add(wheelHolder);
+  // First-person driver arms and hands, aligned to the right-hand-drive steering wheel.
+  const armMat = new THREE.MeshStandardMaterial({ color: 0x26313d, roughness: 0.88 });
+  [-1, 1].forEach((side) => {
+    const shoulder = new THREE.Vector3(dx + side * 0.25, dashY * 0.72, dashZ + 0.58);
+    const wrist = new THREE.Vector3(dx + side * 0.145, dashY + 0.075, dashZ + 0.31);
+    const limb = new THREE.Mesh(new THREE.CylinderGeometry(0.043, 0.052, shoulder.distanceTo(wrist), 10), armMat);
+    limb.position.copy(shoulder).add(wrist).multiplyScalar(0.5);
+    limb.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), new THREE.Vector3().subVectors(wrist, shoulder).normalize());
+    cockpit.add(limb);
+    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.065, 12, 9), XM.skin);
+    hand.position.copy(wrist); hand.scale.set(1, 0.78, 1.25); cockpit.add(hand);
+  });
   // windscreen frame: A-pillars, header, cowl
   const wsZ0 = dashZ - 0.5, wsZ1 = L * -0.01;
   const pilLen = Math.hypot(wsZ1 - wsZ0, H * 0.36);
@@ -4121,9 +4133,29 @@ function argueStart(tc) {
 
 // ==================== PROTOCOL MODE ====================
 var PROT = { on: false, lights: false, siren: false, black: PAINT_COLORS.findIndex((p) => /black/i.test(p.name)), cars: [], bars: [], prev: null };
+let protLightbarTemplate = null, protLightbarLoading = false;
+function loadProtocolLightbar() {
+  if (protLightbarTemplate || protLightbarLoading) return;
+  protLightbarLoading = true;
+  new THREE.GLTFLoader().load(REPO_URLS[0]('police_car_lightbar-v1.glb'), (gltf) => {
+    try {
+      const model = gltf.scene;
+      model.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(model), size = box.getSize(new THREE.Vector3()), center = box.getCenter(new THREE.Vector3());
+      model.position.sub(center);
+      const scale = Math.min(0.95 / Math.max(size.x, 0.001), 0.28 / Math.max(size.z, 0.001), 0.15 / Math.max(size.y, 0.001));
+      model.scale.setScalar(scale);
+      model.traverse((o) => { if (o.isMesh) { o.castShadow = false; o.receiveShadow = false; if (o.material) { o.material = o.material.clone(); o.material.roughness = 0.28; o.material.metalness = 0.35; } } });
+      protLightbarTemplate = model;
+      PROT.bars.forEach((bar) => { while (bar.children.length) bar.remove(bar.children[0]); const unit = protLightbarTemplate.clone(true); unit.position.set(0, 0.78, -2.43); bar.add(unit); });
+    } catch (e) { console.warn('Protocol lightbar model could not be prepared', e); }
+    protLightbarLoading = false;
+  }, undefined, () => { protLightbarLoading = false; console.warn('Protocol lightbar unavailable; built-in lights remain active'); });
+}
 function protBar() {
   const g = new THREE.Group();
-  [[-0.28, 0xff1010], [0.28, 0x1040ff]].forEach(([x, c]) => { const m = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.07, 0.05), new THREE.MeshBasicMaterial({ color: c, toneMapped: false })); m.position.set(x, 0.78, -2.43); g.add(m); });
+  if (protLightbarTemplate) { const unit = protLightbarTemplate.clone(true); unit.position.set(0, 0.78, -2.43); g.add(unit); }
+  else [[-0.28, 0xff1010], [0.28, 0x1040ff]].forEach(([x, c]) => { const m = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.07, 0.05), new THREE.MeshBasicMaterial({ color: c, toneMapped: false })); m.position.set(x, 0.78, -2.43); g.add(m); });
   g.visible = false; scene.add(g); return g;
 }
 function protToggle() {
@@ -4136,7 +4168,7 @@ function protToggle() {
       if (!PROT.on) return;
       selectVehicle('fortuner', false);
       PROT.cars = [1, 2].map((k) => { const root = new THREE.Group(), car = cloneVehicle('hilux'), piv = new THREE.Group(); applyPaint(car, 0); piv.rotation.y = getCarYaw('hilux'); piv.add(car); root.add(piv); scene.add(root); return { root, d: carState.d, yaw: 0, gap: 8 * k }; });
-      PROT.bars = [protBar(), protBar(), protBar()];
+      PROT.bars = [protBar(), protBar(), protBar()]; loadProtocolLightbar(); syncProtocolButtons();
     });
   } else {
     PROT.cars.forEach((c) => scene.remove(c.root)); PROT.bars.forEach((b) => scene.remove(b)); PROT.cars = []; PROT.bars = [];
@@ -4144,13 +4176,30 @@ function protToggle() {
   }
 }
 let protAudio = null;
+function syncProtocolButtons() {
+  const buttons = document.querySelectorAll('#prot-box button');
+  if (buttons[0]) { buttons[0].textContent = PROT.lights ? 'LIGHTS: ON' : 'LIGHTS: OFF'; buttons[0].classList.toggle('active', PROT.lights); }
+  if (buttons[1]) { buttons[1].textContent = PROT.siren ? 'SIREN: ON' : 'SIREN: OFF'; buttons[1].classList.toggle('active', PROT.siren); }
+}
 function protSiren(on) {
-  PROT.siren = on;
-  if (protAudio) { protAudio.close(); protAudio = null; }
-  if (!on) return;
-  const a = protAudio = new (window.AudioContext || window.webkitAudioContext)(), o = a.createOscillator(), l = a.createOscillator(), depth = a.createGain(), g = a.createGain();
-  o.type = 'sawtooth'; o.frequency.value = 950; l.type = 'triangle'; l.frequency.value = 0.45; depth.gain.value = 350; g.gain.value = 0.06;
-  l.connect(depth); depth.connect(o.frequency); o.connect(g); g.connect(a.destination); o.start(); l.start();
+  PROT.siren = !!on;
+  if (protAudio) { const old = protAudio; protAudio = null; try { old.close(); } catch (e) {} }
+  if (!PROT.siren) { syncProtocolButtons(); return; }
+  try {
+    const a = protAudio = new (window.AudioContext || window.webkitAudioContext)();
+    const master = a.createGain(), filter = a.createBiquadFilter(), comp = a.createDynamicsCompressor();
+    const wail = a.createOscillator(), harmonic = a.createOscillator(), lfo = a.createOscillator(), depth = a.createGain();
+    wail.type = 'triangle'; wail.frequency.value = 720;
+    harmonic.type = 'sawtooth'; harmonic.frequency.value = 1440; harmonic.detune.value = -7;
+    lfo.type = 'sine'; lfo.frequency.value = 0.52; depth.gain.value = 410;
+    filter.type = 'lowpass'; filter.frequency.value = 1850; filter.Q.value = 0.7;
+    master.gain.value = 0.038;
+    comp.threshold.value = -22; comp.knee.value = 18; comp.ratio.value = 5; comp.attack.value = 0.01; comp.release.value = 0.16;
+    lfo.connect(depth); depth.connect(wail.frequency); lfo.connect(depth); depth.connect(harmonic.frequency);
+    wail.connect(filter); harmonic.connect(filter); filter.connect(comp); comp.connect(master); master.connect(a.destination);
+    wail.start(); harmonic.start(); lfo.start(); if (a.state === 'suspended') a.resume();
+  } catch (e) { PROT.siren = false; console.warn('Protocol audio unavailable', e); }
+  syncProtocolButtons();
 }
 function protYield(tc) {
   if (!PROT.on) { tc.gives = undefined; return; }
@@ -4182,13 +4231,13 @@ function protUpdate(dt) {
 (function () {
   byId('btn-protocol').addEventListener('click', protToggle);
   window.addEventListener('keydown', (e) => { if (!e.repeat && e.code === 'KeyP') protToggle(); });
-  const box = document.createElement('div'); box.id = 'prot-box'; box.style.cssText = 'position:fixed;left:8px;top:42%;z-index:60;display:flex;flex-direction:column;gap:6px'; box.style.display = 'none';
-  [['Lights', 'j', () => { if (PROT.on) PROT.lights = !PROT.lights; }], ['Siren', 'k', () => { if (PROT.on) protSiren(!PROT.siren); }]].forEach(([t, key, fn]) => {
-    const b = document.createElement('button'); b.textContent = t; b.style.cssText = 'padding:8px 10px;border-radius:10px;background:#0f172acc;color:#fff;font:600 12px sans-serif;border:1px solid #ffffff44';
+  const box = document.createElement('div'); box.id = 'prot-box'; box.style.cssText = 'position:fixed;right:12px;top:76px;z-index:24;display:flex;flex-direction:row;gap:7px;align-items:center;pointer-events:auto'; box.style.display = 'none';
+  [['LIGHTS: OFF', 'j', () => { if (PROT.on) { PROT.lights = !PROT.lights; syncProtocolButtons(); } }], ['SIREN: OFF', 'k', () => { if (PROT.on) protSiren(!PROT.siren); }]].forEach(([t, key, fn]) => {
+    const b = document.createElement('button'); b.textContent = t; b.style.cssText = 'min-width:88px;padding:10px 12px;border-radius:13px;background:linear-gradient(145deg,#17243bdf,#080f20ed);color:#fff;font:800 10px/1.1 sans-serif;letter-spacing:.04em;border:1px solid #ffffff55;box-shadow:0 5px 18px #0008;touch-action:manipulation';
     b.onclick = () => { fn(); b.blur(); }; box.appendChild(b);
     window.addEventListener('keydown', (e) => { if (!e.repeat && e.code === 'Key' + key.toUpperCase()) fn(); });
   });
-  document.body.appendChild(box);
+  document.body.appendChild(box); syncProtocolButtons();
 })();
 function updatePolice(dt) {
   const kmh = Math.abs(carState.speed) * 3.6;
